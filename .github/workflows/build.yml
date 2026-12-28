@@ -13,7 +13,7 @@ jobs:
         gradle-version: 8.5
     - name: Gradle Setup
       run: |
-        mkdir -p app/src/main/java/com/app/hotspot app/src/main/res/layout app/src/main/res/values app/src/main/res/drawable app/src/main/res/mipmap-anydpi-v26
+        mkdir -p app/src/main/java/com/app/hotspot app/src/main/res/layout app/src/main/res/values app/src/main/res/values-night app/src/main/res/drawable app/src/main/res/mipmap-anydpi-v26
         printf "android.useAndroidX=true\norg.gradle.jvmargs=-Xmx2048m\n" > gradle.properties
         cat << 'EOF' > settings.gradle
         pluginManagement { repositories { google(); mavenCentral(); gradlePluginPortal() } }
@@ -75,6 +75,9 @@ jobs:
           <uses-permission android:name="android.permission.USE_EXACT_ALARM"/>
           <uses-permission android:name="android.permission.RECEIVE_BOOT_COMPLETED"/>
           <uses-permission android:name="android.permission.WAKE_LOCK"/>
+          <uses-permission android:name="android.permission.FOREGROUND_SERVICE"/>
+          <uses-permission android:name="android.permission.FOREGROUND_SERVICE_SPECIAL_USE"/>
+          <uses-permission android:name="android.permission.POST_NOTIFICATIONS"/>
           <uses-permission android:name="android.permission.REQUEST_IGNORE_BATTERY_OPTIMIZATIONS"/>
           <uses-permission android:name="android.permission.WRITE_SETTINGS" tools:ignore="ProtectedPermissions"/>
           <uses-permission android:name="android.permission.ACCESS_WIFI_STATE"/>
@@ -89,6 +92,11 @@ jobs:
                 <category android:name="android.intent.category.LAUNCHER"/>
               </intent-filter>
             </activity>
+            <activity android:name=".AddAlarmActivity" android:exported="false"/>
+            <activity android:name=".TriggerActivity" android:exported="false" android:theme="@android:style/Theme.Translucent.NoTitleBar" android:excludeFromRecents="true" android:showWhenLocked="true" android:turnScreenOn="true"/>
+            <service android:name=".KeepAliveService" android:enabled="true" android:exported="false" android:foregroundServiceType="specialUse">
+              <property android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE" android:value="Keep hotspot alarm scheduler active silently"/>
+            </service>
             <receiver android:name=".AlarmReceiver" android:enabled="true" android:exported="true">
               <intent-filter>
                 <action android:name="com.app.hotspot.TRIGGER"/>
@@ -101,16 +109,18 @@ jobs:
           </application>
         </manifest>
         EOF
-    - name: Core Logic
+    - name: Core Logic & Background Service
       run: |
         cat << 'EOF' > app/src/main/java/com/app/hotspot/Core.kt
         package com.app.hotspot
         import android.app.*
         import android.bluetooth.BluetoothDevice
         import android.content.*
+        import android.content.pm.ServiceInfo
         import android.net.ConnectivityManager
         import android.os.*
         import android.provider.Settings
+        import androidx.core.app.NotificationCompat
         import com.google.gson.Gson
         import com.google.gson.reflect.TypeToken
         import org.lsposed.hiddenapibypass.HiddenApiBypass
@@ -167,14 +177,36 @@ jobs:
             return cal.timeInMillis
           }
 
+          fun remainingText(h: Int, m: Int): String {
+            val diffMin = ((nextMs(h, m) - System.currentTimeMillis() + 59999L) / 60000L).coerceAtLeast(1)
+            val hr = diffMin / 60
+            val mn = diffMin % 60
+            return when {
+              hr > 0 && mn > 0 -> "Daily • $hr hr $mn min pachi"
+              hr > 0 -> "Daily • $hr hr pachi"
+              else -> "Daily • $mn min pachi"
+            }
+          }
+
+          fun syncService(c: Context) {
+            val active = getAlarms(c).any { it.enabled } || isAnyBt(c) || getMacs(c).isNotEmpty()
+            val i = Intent(c, KeepAliveService::class.java)
+            if (active) {
+              if (Build.VERSION.SDK_INT >= 26) c.startForegroundService(i) else c.startService(i)
+            } else {
+              c.stopService(i)
+            }
+          }
+
           fun schedule(c: Context, a: AlarmItem) {
-            if (!a.enabled) { cancel(c, a.id); return }
+            if (!a.enabled) { cancel(c, a.id); syncService(c); return }
             val am = c.getSystemService(Context.ALARM_SERVICE) as AlarmManager
             if (Build.VERSION.SDK_INT >= 31 && !am.canScheduleExactAlarms()) return
             val i = Intent(c, AlarmReceiver::class.java).apply { action = "com.app.hotspot.TRIGGER"; putExtra("id", a.id) }
             val pi = PendingIntent.getBroadcast(c, a.id, i, PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE)
             val show = PendingIntent.getActivity(c, a.id, Intent(c, MainActivity::class.java), PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE)
             am.setAlarmClock(AlarmManager.AlarmClockInfo(nextMs(a.hour, a.minute), show), pi)
+            syncService(c)
           }
 
           fun cancel(c: Context, id: Int) {
@@ -183,7 +215,47 @@ jobs:
             am.cancel(PendingIntent.getBroadcast(c, id, i, PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE))
           }
 
-          fun rescheduleAll(c: Context) = getAlarms(c).filter { it.enabled }.forEach { schedule(c, it) }
+          fun rescheduleAll(c: Context) {
+            getAlarms(c).filter { it.enabled }.forEach { schedule(c, it) }
+            syncService(c)
+          }
+        }
+
+        class KeepAliveService : Service() {
+          private val chId = "hs_silent_keepalive"
+          override fun onCreate() {
+            super.onCreate()
+            if (Build.VERSION.SDK_INT >= 26) {
+              val ch = NotificationChannel(chId, "Hotspot Scheduler", NotificationManager.IMPORTANCE_MIN).apply {
+                setSound(null, null); enableVibration(false); setShowBadge(false)
+              }
+              getSystemService(NotificationManager::class.java).createNotificationChannel(ch)
+            }
+          }
+          override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+            val n = NotificationCompat.Builder(this, chId)
+              .setContentTitle("Hotspot Alarm active")
+              .setSmallIcon(android.R.drawable.ic_lock_idle_alarm)
+              .setPriority(NotificationCompat.PRIORITY_MIN)
+              .setSilent(true)
+              .setOngoing(true)
+              .build()
+            if (Build.VERSION.SDK_INT >= 34) startForeground(1, n, ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE)
+            else startForeground(1, n)
+            if (intent?.getBooleanExtra("fire", false) == true) {
+              HotspotHelper.turnOn(applicationContext)
+            }
+            return START_STICKY
+          }
+          override fun onBind(i: Intent?): IBinder? = null
+        }
+
+        class TriggerActivity : Activity() {
+          override fun onCreate(savedInstanceState: Bundle?) {
+            super.onCreate(savedInstanceState)
+            HotspotHelper.turnOn(applicationContext)
+            Handler(Looper.getMainLooper()).postDelayed({ finish() }, 600L)
+          }
         }
 
         class AlarmReceiver : BroadcastReceiver() {
@@ -192,7 +264,7 @@ jobs:
               "com.app.hotspot.TRIGGER" -> {
                 val id = intent.getIntExtra("id", -1)
                 Store.getAlarms(ctx).find { it.id == id }?.let { if (it.enabled) Store.schedule(ctx, it) }
-                runSilent(ctx)
+                fireHotspot(ctx)
               }
               Intent.ACTION_BOOT_COMPLETED, Intent.ACTION_MY_PACKAGE_REPLACED -> Store.rescheduleAll(ctx)
               BluetoothDevice.ACTION_ACL_CONNECTED -> checkBt(ctx, intent)
@@ -205,26 +277,44 @@ jobs:
             val d: BluetoothDevice? = if (Build.VERSION.SDK_INT >= 33) intent.getParcelableExtra(BluetoothDevice.EXTRA_DEVICE, BluetoothDevice::class.java)
             else @Suppress("DEPRECATION") intent.getParcelableExtra(BluetoothDevice.EXTRA_DEVICE)
             val mac = d?.address ?: return
-            if (Store.isAnyBt(ctx) || Store.getMacs(ctx).contains(mac)) runSilent(ctx)
+            if (Store.isAnyBt(ctx) || Store.getMacs(ctx).contains(mac)) fireHotspot(ctx)
           }
-          private fun runSilent(ctx: Context) {
-            val pr = goAsync()
+          private fun fireHotspot(ctx: Context) {
             val wl = (ctx.getSystemService(Context.POWER_SERVICE) as PowerManager).newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "HS::WL")
             wl.acquire(8000L)
-            Thread {
-              try { HotspotHelper.turnOn(ctx.applicationContext); Thread.sleep(2000L) } catch (_: Throwable) {}
-              finally { if (wl.isHeld) wl.release(); pr.finish() }
-            }.start()
+            try {
+              val svc = Intent(ctx, KeepAliveService::class.java).putExtra("fire", true)
+              if (Build.VERSION.SDK_INT >= 26) ctx.startForegroundService(svc) else ctx.startService(svc)
+              val act = Intent(ctx, TriggerActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_NO_ANIMATION)
+              try { ctx.startActivity(act) } catch (_: Throwable) {}
+              HotspotHelper.turnOn(ctx.applicationContext)
+            } finally { if (wl.isHeld) wl.release() }
           }
         }
         EOF
-    - name: UI Layouts
+    - name: System Theme & Layouts
       run: |
+        cat << 'EOF' > app/src/main/res/values/colors.xml
+        <resources>
+          <color name="bg">#F3F4F6</color>
+          <color name="card">#FFFFFF</color>
+          <color name="text_main">#111827</color>
+          <color name="text_sub">#6B7280</color>
+        </resources>
+        EOF
+        cat << 'EOF' > app/src/main/res/values-night/colors.xml
+        <resources>
+          <color name="bg">#000000</color>
+          <color name="card">#1C1C1E</color>
+          <color name="text_main">#FFFFFF</color>
+          <color name="text_sub">#9CA3AF</color>
+        </resources>
+        EOF
         cat << 'EOF' > app/src/main/res/values/themes.xml
         <resources>
-          <style name="AppTheme" parent="Theme.MaterialComponents.NoActionBar">
-            <item name="android:windowBackground">#000000</item>
-            <item name="android:statusBarColor">#000000</item>
+          <style name="AppTheme" parent="Theme.MaterialComponents.DayNight.NoActionBar">
+            <item name="android:windowBackground">@color/bg</item>
+            <item name="android:statusBarColor">@color/bg</item>
             <item name="colorPrimary">#3B82F6</item>
             <item name="colorAccent">#3B82F6</item>
           </style>
@@ -232,31 +322,73 @@ jobs:
         EOF
         cat << 'EOF' > app/src/main/res/drawable/bg_card.xml
         <shape xmlns:android="http://schemas.android.com/apk/res/android">
-          <solid android:color="#1C1C1E"/><corners android:radius="16dp"/>
+          <solid android:color="@color/card"/><corners android:radius="18dp"/>
         </shape>
         EOF
         cat << 'EOF' > app/src/main/res/layout/activity_main.xml
-        <LinearLayout xmlns:android="http://schemas.android.com/apk/res/android" android:layout_width="match_parent" android:layout_height="match_parent" android:background="#000000" android:orientation="vertical" android:paddingTop="12dp">
+        <LinearLayout xmlns:android="http://schemas.android.com/apk/res/android" android:layout_width="match_parent" android:layout_height="match_parent" android:background="@color/bg" android:orientation="vertical" android:paddingTop="12dp">
           <LinearLayout android:layout_width="match_parent" android:layout_height="56dp" android:gravity="center_vertical" android:paddingHorizontal="18dp">
-            <TextView android:layout_width="0dp" android:layout_height="wrap_content" android:layout_weight="1" android:text="Hotspot Alarm" android:textColor="#FFFFFF" android:textSize="24sp" android:textStyle="bold"/>
-            <TextView android:id="@+id/btnAdd" android:layout_width="44dp" android:layout_height="44dp" android:gravity="center" android:text="+" android:textColor="#FFFFFF" android:textSize="30sp"/>
-            <TextView android:id="@+id/btnMore" android:layout_width="44dp" android:layout_height="44dp" android:gravity="center" android:text="⋮" android:textColor="#FFFFFF" android:textSize="26sp"/>
+            <TextView android:layout_width="0dp" android:layout_height="wrap_content" android:layout_weight="1" android:text="Hotspot Alarm" android:textColor="@color/text_main" android:textSize="24sp" android:textStyle="bold"/>
+            <TextView android:id="@+id/btnAdd" android:layout_width="44dp" android:layout_height="44dp" android:gravity="center" android:text="+" android:textColor="@color/text_main" android:textSize="30sp"/>
+            <TextView android:id="@+id/btnMore" android:layout_width="44dp" android:layout_height="44dp" android:gravity="center" android:text="⋮" android:textColor="@color/text_main" android:textSize="26sp"/>
           </LinearLayout>
-          <TextView android:id="@+id/txtEmpty" android:layout_width="match_parent" android:layout_height="wrap_content" android:gravity="center" android:padding="40dp" android:text="Tap + to add daily hotspot alarm" android:textColor="#888888" android:textSize="15sp"/>
+          <TextView android:id="@+id/txtEmpty" android:layout_width="match_parent" android:layout_height="wrap_content" android:gravity="center" android:padding="40dp" android:text="Tap + to add daily hotspot alarm" android:textColor="@color/text_sub" android:textSize="15sp"/>
           <androidx.recyclerview.widget.RecyclerView android:id="@+id/rv" android:layout_width="match_parent" android:layout_height="0dp" android:layout_weight="1" android:paddingHorizontal="14dp"/>
         </LinearLayout>
         EOF
         cat << 'EOF' > app/src/main/res/layout/item_alarm.xml
         <LinearLayout xmlns:android="http://schemas.android.com/apk/res/android" xmlns:app="http://schemas.android.com/apk/res-auto" android:layout_width="match_parent" android:layout_height="wrap_content" android:layout_marginBottom="10dp" android:background="@drawable/bg_card" android:gravity="center_vertical" android:padding="18dp">
           <LinearLayout android:layout_width="0dp" android:layout_height="wrap_content" android:layout_weight="1" android:orientation="vertical">
-            <TextView android:id="@+id/tTime" android:layout_width="wrap_content" android:layout_height="wrap_content" android:textColor="#FFFFFF" android:textSize="30sp" android:textStyle="bold"/>
-            <TextView android:id="@+id/tSub" android:layout_width="wrap_content" android:layout_height="wrap_content" android:textColor="#9CA3AF" android:textSize="13sp"/>
+            <TextView android:id="@+id/tTime" android:layout_width="wrap_content" android:layout_height="wrap_content" android:textColor="@color/text_main" android:textSize="30sp" android:textStyle="bold"/>
+            <TextView android:id="@+id/tSub" android:layout_width="wrap_content" android:layout_height="wrap_content" android:layout_marginTop="2dp" android:textColor="@color/text_sub" android:textSize="13sp"/>
           </LinearLayout>
           <com.google.android.material.switchmaterial.SwitchMaterial android:id="@+id/sw" android:layout_width="wrap_content" android:layout_height="wrap_content" app:thumbTint="#FFFFFF" app:trackTint="#3B82F6"/>
         </LinearLayout>
         EOF
-    - name: MainActivity & Build
+        cat << 'EOF' > app/src/main/res/layout/activity_add_alarm.xml
+        <LinearLayout xmlns:android="http://schemas.android.com/apk/res/android" android:layout_width="match_parent" android:layout_height="match_parent" android:background="@color/bg" android:orientation="vertical" android:paddingTop="12dp">
+          <LinearLayout android:layout_width="match_parent" android:layout_height="56dp" android:gravity="center_vertical" android:paddingHorizontal="16dp">
+            <TextView android:id="@+id/btnClose" android:layout_width="44dp" android:layout_height="44dp" android:gravity="center" android:text="✕" android:textColor="@color/text_main" android:textSize="22sp"/>
+            <TextView android:layout_width="0dp" android:layout_height="wrap_content" android:layout_weight="1" android:layout_marginStart="8dp" android:text="Add Alarm" android:textColor="@color/text_main" android:textSize="20sp" android:textStyle="bold"/>
+            <TextView android:id="@+id/btnSave" android:layout_width="44dp" android:layout_height="44dp" android:gravity="center" android:text="✓" android:textColor="@color/text_main" android:textSize="26sp"/>
+          </LinearLayout>
+          <TimePicker android:id="@+id/timePicker" android:layout_width="match_parent" android:layout_height="wrap_content" android:layout_marginTop="24dp" android:timePickerMode="spinner"/>
+          <LinearLayout android:layout_width="match_parent" android:layout_height="wrap_content" android:layout_margin="18dp" android:background="@drawable/bg_card" android:orientation="vertical" android:padding="18dp">
+            <TextView android:layout_width="wrap_content" android:layout_height="wrap_content" android:text="Repeat: Daily (Auto)" android:textColor="@color/text_main" android:textSize="16sp"/>
+            <TextView android:layout_width="wrap_content" android:layout_height="wrap_content" android:layout_marginTop="10dp" android:text="Mode: Silent Hotspot ON (No sound / No vibration)" android:textColor="@color/text_sub" android:textSize="14sp"/>
+          </LinearLayout>
+        </LinearLayout>
+        EOF
+    - name: Activities & Build
       run: |
+        cat << 'EOF' > app/src/main/java/com/app/hotspot/AddAlarmActivity.kt
+        package com.app.hotspot
+        import android.app.Activity
+        import android.content.Intent
+        import android.os.Bundle
+        import android.view.View
+        import android.widget.TimePicker
+        import androidx.appcompat.app.AppCompatActivity
+        import java.util.Calendar
+
+        class AddAlarmActivity : AppCompatActivity() {
+          override fun onCreate(b: Bundle?) {
+            super.onCreate(b)
+            setContentView(R.layout.activity_add_alarm)
+            val tp = findViewById<TimePicker>(R.id.timePicker)
+            tp.setIs24HourView(false)
+            val c = Calendar.getInstance()
+            tp.hour = intent.getIntExtra("hour", c.get(Calendar.HOUR_OF_DAY))
+            tp.minute = intent.getIntExtra("minute", c.get(Calendar.MINUTE))
+            val editId = intent.getIntExtra("id", -1)
+            findViewById<View>(R.id.btnClose).setOnClickListener { finish() }
+            findViewById<View>(R.id.btnSave).setOnClickListener {
+              setResult(Activity.RESULT_OK, Intent().putExtra("id", editId).putExtra("hour", tp.hour).putExtra("minute", tp.minute))
+              finish()
+            }
+          }
+        }
+        EOF
         cat << 'EOF' > app/src/main/java/com/app/hotspot/MainActivity.kt
         package com.app.hotspot
         import android.Manifest
@@ -270,6 +402,7 @@ jobs:
         import android.provider.Settings
         import android.view.*
         import android.widget.*
+        import androidx.activity.result.contract.ActivityResultContracts
         import androidx.appcompat.app.AlertDialog
         import androidx.appcompat.app.AppCompatActivity
         import androidx.core.app.ActivityCompat
@@ -282,6 +415,26 @@ jobs:
           private lateinit var rv: RecyclerView
           private lateinit var empty: TextView
           private var list = mutableListOf<AlarmItem>()
+          private val handler = Handler(Looper.getMainLooper())
+          private val ticker = object : Runnable {
+            override fun run() { rv.adapter?.notifyDataSetChanged(); handler.postDelayed(this, 30000L) }
+          }
+
+          private val addLauncher = registerForActivityResult(ActivityResultContracts.StartActivityForResult()) { res ->
+            if (res.resultCode == Activity.RESULT_OK && res.data != null) {
+              val id = res.data!!.getIntExtra("id", -1)
+              val h = res.data!!.getIntExtra("hour", 0)
+              val m = res.data!!.getIntExtra("minute", 0)
+              if (id != -1) {
+                val i = list.indexOfFirst { it.id == id }
+                if (i != -1) { list[i] = list[i].copy(hour = h, minute = m, enabled = true); Store.schedule(this, list[i]) }
+              } else {
+                val a = AlarmItem((System.currentTimeMillis() % Int.MAX_VALUE).toInt(), h, m, true)
+                list.add(a); list.sortBy { it.hour * 60 + it.minute }; Store.schedule(this, a)
+              }
+              Store.saveAlarms(this, list); rv.adapter?.notifyDataSetChanged(); refreshEmpty()
+            }
+          }
 
           override fun onCreate(b: Bundle?) {
             super.onCreate(b)
@@ -296,14 +449,14 @@ jobs:
                 val p = v.adapterPosition
                 if (p in list.indices) {
                   Store.cancel(this@MainActivity, list.removeAt(p).id)
-                  Store.saveAlarms(this@MainActivity, list)
+                  Store.saveAlarms(this@MainActivity, list); Store.syncService(this@MainActivity)
                   rv.adapter?.notifyItemRemoved(p); refreshEmpty()
                 }
               }
             }).attachToRecyclerView(rv)
             refreshEmpty()
 
-            findViewById<View>(R.id.btnAdd).setOnClickListener { if (checkPerms()) pickTime(null) }
+            findViewById<View>(R.id.btnAdd).setOnClickListener { if (checkPerms()) openAdd(null) }
             findViewById<View>(R.id.btnMore).setOnClickListener { v ->
               PopupMenu(this, v).apply {
                 menu.add(0, 1, 0, "Bluetooth Devices")
@@ -318,24 +471,20 @@ jobs:
                 }
               }.show()
             }
+            if (Build.VERSION.SDK_INT >= 33 && ContextCompat.checkSelfPermission(this, Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED) {
+              ActivityCompat.requestPermissions(this, arrayOf(Manifest.permission.POST_NOTIFICATIONS), 2)
+            }
             if (!hasPerms()) permDialog()
           }
 
-          override fun onResume() { super.onResume(); Store.rescheduleAll(this); rv.adapter?.notifyDataSetChanged() }
+          override fun onResume() { super.onResume(); Store.rescheduleAll(this); handler.post(ticker) }
+          override fun onPause() { super.onPause(); handler.removeCallbacks(ticker) }
           private fun refreshEmpty() { empty.visibility = if (list.isEmpty()) View.VISIBLE else View.GONE }
 
-          private fun pickTime(edit: AlarmItem?) {
-            val c = Calendar.getInstance()
-            TimePickerDialog(this, android.R.style.Theme_DeviceDefault_Dialog_Alert, { _, h, m ->
-              if (edit != null) {
-                val i = list.indexOfFirst { it.id == edit.id }
-                if (i != -1) { list[i] = edit.copy(hour = h, minute = m, enabled = true); Store.schedule(this, list[i]) }
-              } else {
-                val a = AlarmItem((System.currentTimeMillis() % Int.MAX_VALUE).toInt(), h, m, true)
-                list.add(a); list.sortBy { it.hour * 60 + it.minute }; Store.schedule(this, a)
-              }
-              Store.saveAlarms(this, list); rv.adapter?.notifyDataSetChanged(); refreshEmpty()
-            }, edit?.hour ?: c.get(Calendar.HOUR_OF_DAY), edit?.minute ?: c.get(Calendar.MINUTE), false).show()
+          private fun openAdd(edit: AlarmItem?) {
+            val i = Intent(this, AddAlarmActivity::class.java)
+            if (edit != null) i.putExtra("id", edit.id).putExtra("hour", edit.hour).putExtra("minute", edit.minute)
+            addLauncher.launch(i)
           }
 
           @SuppressLint("MissingPermission")
@@ -348,12 +497,12 @@ jobs:
             val names = mutableListOf("Any Paired Bluetooth"); val macs = mutableListOf("ANY"); val chk = mutableListOf(Store.isAnyBt(this))
             bonded.forEach { names.add("${it.name ?: "Device"} (${it.address})"); macs.add(it.address); chk.add(saved.contains(it.address)) }
             val arr = chk.toBooleanArray()
-            AlertDialog.Builder(this, android.R.style.Theme_DeviceDefault_Dialog_Alert)
-              .setTitle("Bluetooth Trigger")
+            AlertDialog.Builder(this).setTitle("Bluetooth Trigger")
               .setMultiChoiceItems(names.toTypedArray(), arr) { _, w, c -> arr[w] = c }
               .setPositiveButton("Save") { _, _ ->
                 Store.setAnyBt(this, arr[0])
                 Store.saveMacs(this, (1 until macs.size).filter { arr[it] }.map { macs[it] }.toSet())
+                Store.syncService(this)
               }.setNegativeButton("Cancel", null).show()
           }
 
@@ -372,7 +521,7 @@ jobs:
               "2. Alarms & Reminders: ${if (Build.VERSION.SDK_INT < 31 || am.canScheduleExactAlarms()) "ON" else "OFF"}",
               "3. Battery Unrestricted: ${if (pm.isIgnoringBatteryOptimizations(packageName)) "ON" else "OFF"}"
             )
-            AlertDialog.Builder(this, android.R.style.Theme_DeviceDefault_Dialog_Alert).setTitle("Permissions")
+            AlertDialog.Builder(this).setTitle("Permissions")
               .setItems(items) { _, w ->
                 when (w) {
                   0 -> startActivity(Intent(Settings.ACTION_MANAGE_WRITE_SETTINGS, Uri.parse("package:$packageName")))
@@ -392,14 +541,14 @@ jobs:
               val a = list[p]
               val h12 = if (a.hour % 12 == 0) 12 else a.hour % 12
               h.t.text = String.format(Locale.US, "%02d:%02d %s", h12, a.minute, if (a.hour < 12) "AM" else "PM")
-              h.s.text = if (a.enabled) "Daily, Hotspot ON" else "Daily, Off"
+              h.s.text = if (a.enabled) Store.remainingText(a.hour, a.minute) else "Daily • Off"
               h.sw.setOnCheckedChangeListener(null); h.sw.isChecked = a.enabled
               h.sw.setOnCheckedChangeListener { _, c ->
                 a.enabled = c; Store.saveAlarms(this@MainActivity, list)
-                if (c) { if (checkPerms()) Store.schedule(this@MainActivity, a) } else Store.cancel(this@MainActivity, a.id)
-                h.s.text = if (c) "Daily, Hotspot ON" else "Daily, Off"
+                if (c) { if (checkPerms()) Store.schedule(this@MainActivity, a) } else { Store.cancel(this@MainActivity, a.id); Store.syncService(this@MainActivity) }
+                h.s.text = if (c) Store.remainingText(a.hour, a.minute) else "Daily • Off"
               }
-              h.itemView.setOnClickListener { pickTime(a) }
+              h.itemView.setOnClickListener { openAdd(a) }
             }
           }
         }

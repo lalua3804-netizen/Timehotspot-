@@ -75,6 +75,7 @@ jobs:
           <uses-permission android:name="android.permission.USE_EXACT_ALARM"/>
           <uses-permission android:name="android.permission.RECEIVE_BOOT_COMPLETED"/>
           <uses-permission android:name="android.permission.WAKE_LOCK"/>
+          <uses-permission android:name="android.permission.SYSTEM_ALERT_WINDOW"/>
           <uses-permission android:name="android.permission.FOREGROUND_SERVICE"/>
           <uses-permission android:name="android.permission.FOREGROUND_SERVICE_SPECIAL_USE"/>
           <uses-permission android:name="android.permission.POST_NOTIFICATIONS"/>
@@ -109,7 +110,7 @@ jobs:
           </application>
         </manifest>
         EOF
-    - name: Core Logic & Background Service
+    - name: Core Logic & TimeTick Service
       run: |
         cat << 'EOF' > app/src/main/java/com/app/hotspot/Core.kt
         package com.app.hotspot
@@ -201,11 +202,12 @@ jobs:
           fun schedule(c: Context, a: AlarmItem) {
             if (!a.enabled) { cancel(c, a.id); syncService(c); return }
             val am = c.getSystemService(Context.ALARM_SERVICE) as AlarmManager
-            if (Build.VERSION.SDK_INT >= 31 && !am.canScheduleExactAlarms()) return
-            val i = Intent(c, AlarmReceiver::class.java).apply { action = "com.app.hotspot.TRIGGER"; putExtra("id", a.id) }
-            val pi = PendingIntent.getBroadcast(c, a.id, i, PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE)
-            val show = PendingIntent.getActivity(c, a.id, Intent(c, MainActivity::class.java), PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE)
-            am.setAlarmClock(AlarmManager.AlarmClockInfo(nextMs(a.hour, a.minute), show), pi)
+            if (Build.VERSION.SDK_INT < 31 || am.canScheduleExactAlarms()) {
+              val i = Intent(c, AlarmReceiver::class.java).apply { action = "com.app.hotspot.TRIGGER"; putExtra("id", a.id) }
+              val pi = PendingIntent.getBroadcast(c, a.id, i, PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE)
+              val show = PendingIntent.getActivity(c, a.id, Intent(c, MainActivity::class.java), PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE)
+              am.setAlarmClock(AlarmManager.AlarmClockInfo(nextMs(a.hour, a.minute), show), pi)
+            }
             syncService(c)
           }
 
@@ -223,6 +225,11 @@ jobs:
 
         class KeepAliveService : Service() {
           private val chId = "hs_silent_keepalive"
+          private var lastKey = ""
+          private val tickRx = object : BroadcastReceiver() {
+            override fun onReceive(c: Context, i: Intent) { checkNow() }
+          }
+
           override fun onCreate() {
             super.onCreate()
             if (Build.VERSION.SDK_INT >= 26) {
@@ -231,7 +238,39 @@ jobs:
               }
               getSystemService(NotificationManager::class.java).createNotificationChannel(ch)
             }
+            val filter = IntentFilter(Intent.ACTION_TIME_TICK)
+            if (Build.VERSION.SDK_INT >= 33) registerReceiver(tickRx, filter, Context.RECEIVER_EXPORTED)
+            else registerReceiver(tickRx, filter)
           }
+
+          override fun onDestroy() {
+            try { unregisterReceiver(tickRx) } catch (_: Throwable) {}
+            super.onDestroy()
+          }
+
+          private fun checkNow() {
+            val cal = Calendar.getInstance()
+            val h = cal.get(Calendar.HOUR_OF_DAY)
+            val m = cal.get(Calendar.MINUTE)
+            val key = "${cal.get(Calendar.DAY_OF_YEAR)}_$h:$m"
+            if (key == lastKey) return
+            val hit = Store.getAlarms(applicationContext).any { it.enabled && it.hour == h && it.minute == m }
+            if (hit) {
+              lastKey = key
+              fireNow()
+            }
+          }
+
+          private fun fireNow() {
+            val wl = (getSystemService(Context.POWER_SERVICE) as PowerManager).newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "HS::SvcWL")
+            wl.acquire(8000L)
+            try {
+              HotspotHelper.turnOn(applicationContext)
+              val act = Intent(this, TriggerActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_NO_ANIMATION)
+              try { startActivity(act) } catch (_: Throwable) {}
+            } finally { if (wl.isHeld) wl.release() }
+          }
+
           override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
             val n = NotificationCompat.Builder(this, chId)
               .setContentTitle("Hotspot Alarm active")
@@ -242,9 +281,7 @@ jobs:
               .build()
             if (Build.VERSION.SDK_INT >= 34) startForeground(1, n, ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE)
             else startForeground(1, n)
-            if (intent?.getBooleanExtra("fire", false) == true) {
-              HotspotHelper.turnOn(applicationContext)
-            }
+            if (intent?.getBooleanExtra("fire", false) == true) fireNow()
             return START_STICKY
           }
           override fun onBind(i: Intent?): IBinder? = null
@@ -254,7 +291,7 @@ jobs:
           override fun onCreate(savedInstanceState: Bundle?) {
             super.onCreate(savedInstanceState)
             HotspotHelper.turnOn(applicationContext)
-            Handler(Looper.getMainLooper()).postDelayed({ finish() }, 600L)
+            Handler(Looper.getMainLooper()).postDelayed({ finish() }, 700L)
           }
         }
 
@@ -280,15 +317,8 @@ jobs:
             if (Store.isAnyBt(ctx) || Store.getMacs(ctx).contains(mac)) fireHotspot(ctx)
           }
           private fun fireHotspot(ctx: Context) {
-            val wl = (ctx.getSystemService(Context.POWER_SERVICE) as PowerManager).newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "HS::WL")
-            wl.acquire(8000L)
-            try {
-              val svc = Intent(ctx, KeepAliveService::class.java).putExtra("fire", true)
-              if (Build.VERSION.SDK_INT >= 26) ctx.startForegroundService(svc) else ctx.startService(svc)
-              val act = Intent(ctx, TriggerActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_NO_ANIMATION)
-              try { ctx.startActivity(act) } catch (_: Throwable) {}
-              HotspotHelper.turnOn(ctx.applicationContext)
-            } finally { if (wl.isHeld) wl.release() }
+            val svc = Intent(ctx, KeepAliveService::class.java).putExtra("fire", true)
+            if (Build.VERSION.SDK_INT >= 26) ctx.startForegroundService(svc) else ctx.startService(svc)
           }
         }
         EOF
@@ -508,7 +538,7 @@ jobs:
 
           private fun hasPerms(): Boolean {
             val am = getSystemService(ALARM_SERVICE) as AlarmManager
-            return Settings.System.canWrite(this) && (Build.VERSION.SDK_INT < 31 || am.canScheduleExactAlarms())
+            return Settings.System.canWrite(this) && Settings.canDrawOverlays(this) && (Build.VERSION.SDK_INT < 31 || am.canScheduleExactAlarms())
           }
           private fun checkPerms(): Boolean { if (!hasPerms()) { permDialog(); return false }; return true }
 
@@ -518,15 +548,17 @@ jobs:
             val pm = getSystemService(POWER_SERVICE) as PowerManager
             val items = arrayOf(
               "1. Write Settings (Hotspot): ${if (Settings.System.canWrite(this)) "ON" else "OFF"}",
-              "2. Alarms & Reminders: ${if (Build.VERSION.SDK_INT < 31 || am.canScheduleExactAlarms()) "ON" else "OFF"}",
-              "3. Battery Unrestricted: ${if (pm.isIgnoringBatteryOptimizations(packageName)) "ON" else "OFF"}"
+              "2. Display Over Other Apps: ${if (Settings.canDrawOverlays(this)) "ON" else "OFF"}",
+              "3. Alarms & Reminders: ${if (Build.VERSION.SDK_INT < 31 || am.canScheduleExactAlarms()) "ON" else "OFF"}",
+              "4. Battery Unrestricted: ${if (pm.isIgnoringBatteryOptimizations(packageName)) "ON" else "OFF"}"
             )
             AlertDialog.Builder(this).setTitle("Permissions")
               .setItems(items) { _, w ->
                 when (w) {
                   0 -> startActivity(Intent(Settings.ACTION_MANAGE_WRITE_SETTINGS, Uri.parse("package:$packageName")))
-                  1 -> if (Build.VERSION.SDK_INT >= 31) startActivity(Intent(Settings.ACTION_REQUEST_SCHEDULE_EXACT_ALARM, Uri.parse("package:$packageName")))
-                  2 -> startActivity(Intent(Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS, Uri.parse("package:$packageName")))
+                  1 -> startActivity(Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION, Uri.parse("package:$packageName")))
+                  2 -> if (Build.VERSION.SDK_INT >= 31) startActivity(Intent(Settings.ACTION_REQUEST_SCHEDULE_EXACT_ALARM, Uri.parse("package:$packageName")))
+                  3 -> startActivity(Intent(Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS, Uri.parse("package:$packageName")))
                 }
               }.setPositiveButton("Done", null).show()
           }

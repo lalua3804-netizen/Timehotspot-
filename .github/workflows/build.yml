@@ -13,7 +13,7 @@ jobs:
         gradle-version: 8.5
     - name: Gradle Setup
       run: |
-        mkdir -p app/src/main/java/com/app/hotspot app/src/main/res/layout app/src/main/res/values app/src/main/res/values-night app/src/main/res/drawable app/src/main/res/mipmap-anydpi-v26
+        mkdir -p app/src/main/java/com/app/hotspot app/src/main/res/layout app/src/main/res/values app/src/main/res/values-night app/src/main/res/drawable app/src/main/res/mipmap-anydpi-v26 app/src/main/res/xml
         printf "android.useAndroidX=true\norg.gradle.jvmargs=-Xmx2048m\n" > gradle.properties
         cat << 'EOF' > settings.gradle
         pluginManagement { repositories { google(); mavenCentral(); gradlePluginPortal() } }
@@ -44,11 +44,12 @@ jobs:
           implementation 'androidx.appcompat:appcompat:1.6.1'
           implementation 'com.google.android.material:material:1.11.0'
           implementation 'androidx.recyclerview:recyclerview:1.3.2'
+          implementation 'androidx.work:work-runtime-ktx:2.9.0'
           implementation 'org.lsposed.hiddenapibypass:hiddenapibypass:4.3'
           implementation 'com.google.code.gson:gson:2.10.1'
         }
         EOF
-    - name: Icon and Manifest
+    - name: Icon, XML & Manifest
       run: |
         cat << 'EOF' > app/src/main/res/drawable/ic_bg.xml
         <vector xmlns:android="http://schemas.android.com/apk/res/android" android:width="108dp" android:height="108dp" android:viewportWidth="108" android:viewportHeight="108">
@@ -69,16 +70,18 @@ jobs:
         </adaptive-icon>
         EOF
         cp app/src/main/res/mipmap-anydpi-v26/ic_launcher.xml app/src/main/res/mipmap-anydpi-v26/ic_launcher_round.xml
+        cat << 'EOF' > app/src/main/res/xml/acc_config.xml
+        <accessibility-service xmlns:android="http://schemas.android.com/apk/res/android"
+          android:accessibilityFeedbackType="feedbackGeneric"
+          android:notificationTimeout="1000"
+          android:canRetrieveWindowContent="false"/>
+        EOF
         cat << 'EOF' > app/src/main/AndroidManifest.xml
         <manifest xmlns:android="http://schemas.android.com/apk/res/android" xmlns:tools="http://schemas.android.com/tools">
           <uses-permission android:name="android.permission.SCHEDULE_EXACT_ALARM"/>
           <uses-permission android:name="android.permission.USE_EXACT_ALARM"/>
           <uses-permission android:name="android.permission.RECEIVE_BOOT_COMPLETED"/>
           <uses-permission android:name="android.permission.WAKE_LOCK"/>
-          <uses-permission android:name="android.permission.SYSTEM_ALERT_WINDOW"/>
-          <uses-permission android:name="android.permission.FOREGROUND_SERVICE"/>
-          <uses-permission android:name="android.permission.FOREGROUND_SERVICE_SPECIAL_USE"/>
-          <uses-permission android:name="android.permission.POST_NOTIFICATIONS"/>
           <uses-permission android:name="android.permission.REQUEST_IGNORE_BATTERY_OPTIMIZATIONS"/>
           <uses-permission android:name="android.permission.WRITE_SETTINGS" tools:ignore="ProtectedPermissions"/>
           <uses-permission android:name="android.permission.ACCESS_WIFI_STATE"/>
@@ -94,15 +97,19 @@ jobs:
               </intent-filter>
             </activity>
             <activity android:name=".AddAlarmActivity" android:exported="false"/>
-            <activity android:name=".TriggerActivity" android:exported="false" android:theme="@android:style/Theme.Translucent.NoTitleBar" android:excludeFromRecents="true" android:showWhenLocked="true" android:turnScreenOn="true"/>
-            <service android:name=".KeepAliveService" android:enabled="true" android:exported="false" android:foregroundServiceType="specialUse">
-              <property android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE" android:value="Keep hotspot alarm scheduler active silently"/>
+            <service android:name=".HotspotAccessibilityService" android:exported="true" android:permission="android.permission.BIND_ACCESSIBILITY_SERVICE">
+              <intent-filter><action android:name="android.accessibilityservice.AccessibilityService"/></intent-filter>
+              <meta-data android:name="android.accessibilityservice" android:resource="@xml/acc_config"/>
+            </service>
+            <service android:name=".HotspotNotifListener" android:exported="true" android:permission="android.permission.BIND_NOTIFICATION_LISTENER_SERVICE">
+              <intent-filter><action android:name="android.service.notification.NotificationListenerService"/></intent-filter>
             </service>
             <receiver android:name=".AlarmReceiver" android:enabled="true" android:exported="true">
               <intent-filter>
                 <action android:name="com.app.hotspot.TRIGGER"/>
                 <action android:name="android.intent.action.BOOT_COMPLETED"/>
                 <action android:name="android.intent.action.MY_PACKAGE_REPLACED"/>
+                <action android:name="android.intent.action.USER_PRESENT"/>
                 <action android:name="android.bluetooth.device.action.ACL_CONNECTED"/>
                 <action android:name="android.bluetooth.device.action.BOND_STATE_CHANGED"/>
               </intent-filter>
@@ -110,28 +117,32 @@ jobs:
           </application>
         </manifest>
         EOF
-    - name: Core Logic & TimeTick Service
+    - name: Core Logic, Dual Services & Watchdog
       run: |
         cat << 'EOF' > app/src/main/java/com/app/hotspot/Core.kt
         package com.app.hotspot
+        import android.accessibilityservice.AccessibilityService
         import android.app.*
         import android.bluetooth.BluetoothDevice
         import android.content.*
-        import android.content.pm.ServiceInfo
         import android.net.ConnectivityManager
         import android.os.*
         import android.provider.Settings
-        import androidx.core.app.NotificationCompat
+        import android.service.notification.NotificationListenerService
+        import android.view.accessibility.AccessibilityEvent
+        import androidx.work.*
         import com.google.gson.Gson
         import com.google.gson.reflect.TypeToken
         import org.lsposed.hiddenapibypass.HiddenApiBypass
         import java.lang.reflect.Proxy
         import java.util.*
         import java.util.concurrent.Executor
+        import java.util.concurrent.TimeUnit
 
         data class AlarmItem(val id: Int, val hour: Int, val minute: Int, var enabled: Boolean = true)
 
         object HotspotHelper {
+          @Synchronized
           fun turnOn(ctx: Context): Boolean {
             if (!Settings.System.canWrite(ctx)) return false
             try { if (Build.VERSION.SDK_INT >= 28) HiddenApiBypass.addHiddenApiExemptions("") } catch (_: Throwable) {}
@@ -155,6 +166,23 @@ jobs:
             } catch (_: Throwable) {}
             return false
           }
+
+          fun checkAndFireMinute(ctx: Context) {
+            val cal = Calendar.getInstance()
+            val h = cal.get(Calendar.HOUR_OF_DAY)
+            val m = cal.get(Calendar.MINUTE)
+            val key = "${cal.get(Calendar.DAY_OF_YEAR)}_$h:$m"
+            val hit = Store.getAlarms(ctx).any { it.enabled && it.hour == h && it.minute == m }
+            if (hit && Store.markFiredIfNew(ctx, key)) {
+              fireWithWakeLock(ctx)
+            }
+          }
+
+          fun fireWithWakeLock(ctx: Context) {
+            val wl = (ctx.getSystemService(Context.POWER_SERVICE) as PowerManager).newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "HS::WL")
+            wl.acquire(6000L)
+            try { turnOn(ctx.applicationContext) } finally { if (wl.isHeld) wl.release() }
+          }
         }
 
         object Store {
@@ -169,6 +197,13 @@ jobs:
           fun saveMacs(c: Context, s: Set<String>) = p(c).edit().putStringSet("macs", s).apply()
           fun isAnyBt(c: Context) = p(c).getBoolean("any_bt", false)
           fun setAnyBt(c: Context, b: Boolean) = p(c).edit().putBoolean("any_bt", b).apply()
+
+          @Synchronized
+          fun markFiredIfNew(c: Context, key: String): Boolean {
+            if (p(c).getString("last_key", "") == key) return false
+            p(c).edit().putString("last_key", key).apply()
+            return true
+          }
 
           fun nextMs(h: Int, m: Int): Long {
             val cal = Calendar.getInstance().apply {
@@ -189,18 +224,8 @@ jobs:
             }
           }
 
-          fun syncService(c: Context) {
-            val active = getAlarms(c).any { it.enabled } || isAnyBt(c) || getMacs(c).isNotEmpty()
-            val i = Intent(c, KeepAliveService::class.java)
-            if (active) {
-              if (Build.VERSION.SDK_INT >= 26) c.startForegroundService(i) else c.startService(i)
-            } else {
-              c.stopService(i)
-            }
-          }
-
           fun schedule(c: Context, a: AlarmItem) {
-            if (!a.enabled) { cancel(c, a.id); syncService(c); return }
+            if (!a.enabled) { cancel(c, a.id); return }
             val am = c.getSystemService(Context.ALARM_SERVICE) as AlarmManager
             if (Build.VERSION.SDK_INT < 31 || am.canScheduleExactAlarms()) {
               val i = Intent(c, AlarmReceiver::class.java).apply { action = "com.app.hotspot.TRIGGER"; putExtra("id", a.id) }
@@ -208,7 +233,7 @@ jobs:
               val show = PendingIntent.getActivity(c, a.id, Intent(c, MainActivity::class.java), PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE)
               am.setAlarmClock(AlarmManager.AlarmClockInfo(nextMs(a.hour, a.minute), show), pi)
             }
-            syncService(c)
+            startWatchdog(c)
           }
 
           fun cancel(c: Context, id: Int) {
@@ -219,106 +244,86 @@ jobs:
 
           fun rescheduleAll(c: Context) {
             getAlarms(c).filter { it.enabled }.forEach { schedule(c, it) }
-            syncService(c)
+            if (getAlarms(c).any { it.enabled }) startWatchdog(c)
+          }
+
+          fun startWatchdog(c: Context) {
+            val req = PeriodicWorkRequestBuilder<AlarmWatchdog>(15, TimeUnit.MINUTES).build()
+            WorkManager.getInstance(c).enqueueUniquePeriodicWork("hs_watchdog", ExistingPeriodicWorkPolicy.KEEP, req)
           }
         }
 
-        class KeepAliveService : Service() {
-          private val chId = "hs_silent_keepalive"
-          private var lastKey = ""
-          private val tickRx = object : BroadcastReceiver() {
-            override fun onReceive(c: Context, i: Intent) { checkNow() }
+        class AlarmWatchdog(ctx: Context, params: WorkerParameters) : Worker(ctx, params) {
+          override fun doWork(): Result {
+            Store.rescheduleAll(applicationContext)
+            HotspotHelper.checkAndFireMinute(applicationContext)
+            return Result.success()
           }
+        }
 
+        class HotspotAccessibilityService : AccessibilityService() {
+          private val rx = object : BroadcastReceiver() {
+            override fun onReceive(c: Context, i: Intent) {
+              if (i.action == Intent.ACTION_TIME_TICK) HotspotHelper.checkAndFireMinute(applicationContext)
+              else AlarmReceiver.handleBt(applicationContext, i)
+            }
+          }
+          override fun onServiceConnected() {
+            val f = IntentFilter().apply {
+              addAction(Intent.ACTION_TIME_TICK)
+              addAction(BluetoothDevice.ACTION_ACL_CONNECTED)
+              addAction(BluetoothDevice.ACTION_BOND_STATE_CHANGED)
+            }
+            if (Build.VERSION.SDK_INT >= 33) registerReceiver(rx, f, Context.RECEIVER_EXPORTED) else registerReceiver(rx, f)
+            Store.rescheduleAll(applicationContext)
+          }
+          override fun onAccessibilityEvent(e: AccessibilityEvent?) {}
+          override fun onInterrupt() {}
+          override fun onDestroy() { try { unregisterReceiver(rx) } catch (_: Throwable) {}; super.onDestroy() }
+        }
+
+        class HotspotNotifListener : NotificationListenerService() {
+          private val rx = object : BroadcastReceiver() {
+            override fun onReceive(c: Context, i: Intent) {
+              if (i.action == Intent.ACTION_TIME_TICK) HotspotHelper.checkAndFireMinute(applicationContext)
+              else AlarmReceiver.handleBt(applicationContext, i)
+            }
+          }
           override fun onCreate() {
             super.onCreate()
-            if (Build.VERSION.SDK_INT >= 26) {
-              val ch = NotificationChannel(chId, "Hotspot Scheduler", NotificationManager.IMPORTANCE_MIN).apply {
-                setSound(null, null); enableVibration(false); setShowBadge(false)
-              }
-              getSystemService(NotificationManager::class.java).createNotificationChannel(ch)
+            val f = IntentFilter().apply {
+              addAction(Intent.ACTION_TIME_TICK)
+              addAction(BluetoothDevice.ACTION_ACL_CONNECTED)
+              addAction(BluetoothDevice.ACTION_BOND_STATE_CHANGED)
             }
-            val filter = IntentFilter(Intent.ACTION_TIME_TICK)
-            if (Build.VERSION.SDK_INT >= 33) registerReceiver(tickRx, filter, Context.RECEIVER_EXPORTED)
-            else registerReceiver(tickRx, filter)
+            if (Build.VERSION.SDK_INT >= 33) registerReceiver(rx, f, Context.RECEIVER_EXPORTED) else registerReceiver(rx, f)
           }
-
-          override fun onDestroy() {
-            try { unregisterReceiver(tickRx) } catch (_: Throwable) {}
-            super.onDestroy()
-          }
-
-          private fun checkNow() {
-            val cal = Calendar.getInstance()
-            val h = cal.get(Calendar.HOUR_OF_DAY)
-            val m = cal.get(Calendar.MINUTE)
-            val key = "${cal.get(Calendar.DAY_OF_YEAR)}_$h:$m"
-            if (key == lastKey) return
-            val hit = Store.getAlarms(applicationContext).any { it.enabled && it.hour == h && it.minute == m }
-            if (hit) {
-              lastKey = key
-              fireNow()
-            }
-          }
-
-          private fun fireNow() {
-            val wl = (getSystemService(Context.POWER_SERVICE) as PowerManager).newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "HS::SvcWL")
-            wl.acquire(8000L)
-            try {
-              HotspotHelper.turnOn(applicationContext)
-              val act = Intent(this, TriggerActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_NO_ANIMATION)
-              try { startActivity(act) } catch (_: Throwable) {}
-            } finally { if (wl.isHeld) wl.release() }
-          }
-
-          override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
-            val n = NotificationCompat.Builder(this, chId)
-              .setContentTitle("Hotspot Alarm active")
-              .setSmallIcon(android.R.drawable.ic_lock_idle_alarm)
-              .setPriority(NotificationCompat.PRIORITY_MIN)
-              .setSilent(true)
-              .setOngoing(true)
-              .build()
-            if (Build.VERSION.SDK_INT >= 34) startForeground(1, n, ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE)
-            else startForeground(1, n)
-            if (intent?.getBooleanExtra("fire", false) == true) fireNow()
-            return START_STICKY
-          }
-          override fun onBind(i: Intent?): IBinder? = null
-        }
-
-        class TriggerActivity : Activity() {
-          override fun onCreate(savedInstanceState: Bundle?) {
-            super.onCreate(savedInstanceState)
-            HotspotHelper.turnOn(applicationContext)
-            Handler(Looper.getMainLooper()).postDelayed({ finish() }, 700L)
-          }
+          override fun onDestroy() { try { unregisterReceiver(rx) } catch (_: Throwable) {}; super.onDestroy() }
         }
 
         class AlarmReceiver : BroadcastReceiver() {
+          companion object {
+            fun handleBt(ctx: Context, intent: Intent) {
+              if (intent.action == BluetoothDevice.ACTION_BOND_STATE_CHANGED &&
+                  intent.getIntExtra(BluetoothDevice.EXTRA_BOND_STATE, 10) != BluetoothDevice.BOND_BONDED) return
+              val d: BluetoothDevice? = if (Build.VERSION.SDK_INT >= 33) intent.getParcelableExtra(BluetoothDevice.EXTRA_DEVICE, BluetoothDevice::class.java)
+              else @Suppress("DEPRECATION") intent.getParcelableExtra(BluetoothDevice.EXTRA_DEVICE)
+              val mac = d?.address ?: return
+              if (Store.isAnyBt(ctx) || Store.getMacs(ctx).contains(mac)) HotspotHelper.fireWithWakeLock(ctx)
+            }
+          }
           override fun onReceive(ctx: Context, intent: Intent) {
             when (intent.action) {
               "com.app.hotspot.TRIGGER" -> {
                 val id = intent.getIntExtra("id", -1)
                 Store.getAlarms(ctx).find { it.id == id }?.let { if (it.enabled) Store.schedule(ctx, it) }
-                fireHotspot(ctx)
+                val cal = Calendar.getInstance()
+                val key = "${cal.get(Calendar.DAY_OF_YEAR)}_${cal.get(Calendar.HOUR_OF_DAY)}:${cal.get(Calendar.MINUTE)}"
+                if (Store.markFiredIfNew(ctx, key)) HotspotHelper.fireWithWakeLock(ctx)
               }
-              Intent.ACTION_BOOT_COMPLETED, Intent.ACTION_MY_PACKAGE_REPLACED -> Store.rescheduleAll(ctx)
-              BluetoothDevice.ACTION_ACL_CONNECTED -> checkBt(ctx, intent)
-              BluetoothDevice.ACTION_BOND_STATE_CHANGED -> {
-                if (intent.getIntExtra(BluetoothDevice.EXTRA_BOND_STATE, 10) == BluetoothDevice.BOND_BONDED) checkBt(ctx, intent)
-              }
+              Intent.ACTION_BOOT_COMPLETED, Intent.ACTION_MY_PACKAGE_REPLACED, Intent.ACTION_USER_PRESENT -> Store.rescheduleAll(ctx)
+              BluetoothDevice.ACTION_ACL_CONNECTED, BluetoothDevice.ACTION_BOND_STATE_CHANGED -> handleBt(ctx, intent)
             }
-          }
-          private fun checkBt(ctx: Context, intent: Intent) {
-            val d: BluetoothDevice? = if (Build.VERSION.SDK_INT >= 33) intent.getParcelableExtra(BluetoothDevice.EXTRA_DEVICE, BluetoothDevice::class.java)
-            else @Suppress("DEPRECATION") intent.getParcelableExtra(BluetoothDevice.EXTRA_DEVICE)
-            val mac = d?.address ?: return
-            if (Store.isAnyBt(ctx) || Store.getMacs(ctx).contains(mac)) fireHotspot(ctx)
-          }
-          private fun fireHotspot(ctx: Context) {
-            val svc = Intent(ctx, KeepAliveService::class.java).putExtra("fire", true)
-            if (Build.VERSION.SDK_INT >= 26) ctx.startForegroundService(svc) else ctx.startService(svc)
           }
         }
         EOF
@@ -385,7 +390,7 @@ jobs:
           <TimePicker android:id="@+id/timePicker" android:layout_width="match_parent" android:layout_height="wrap_content" android:layout_marginTop="24dp" android:timePickerMode="spinner"/>
           <LinearLayout android:layout_width="match_parent" android:layout_height="wrap_content" android:layout_margin="18dp" android:background="@drawable/bg_card" android:orientation="vertical" android:padding="18dp">
             <TextView android:layout_width="wrap_content" android:layout_height="wrap_content" android:text="Repeat: Daily (Auto)" android:textColor="@color/text_main" android:textSize="16sp"/>
-            <TextView android:layout_width="wrap_content" android:layout_height="wrap_content" android:layout_marginTop="10dp" android:text="Mode: Silent Hotspot ON (No sound / No vibration)" android:textColor="@color/text_sub" android:textSize="14sp"/>
+            <TextView android:layout_width="wrap_content" android:layout_height="wrap_content" android:layout_marginTop="10dp" android:text="Mode: 100% Silent Background Hotspot ON" android:textColor="@color/text_sub" android:textSize="14sp"/>
           </LinearLayout>
         </LinearLayout>
         EOF
@@ -479,7 +484,7 @@ jobs:
                 val p = v.adapterPosition
                 if (p in list.indices) {
                   Store.cancel(this@MainActivity, list.removeAt(p).id)
-                  Store.saveAlarms(this@MainActivity, list); Store.syncService(this@MainActivity)
+                  Store.saveAlarms(this@MainActivity, list)
                   rv.adapter?.notifyItemRemoved(p); refreshEmpty()
                 }
               }
@@ -490,7 +495,7 @@ jobs:
             findViewById<View>(R.id.btnMore).setOnClickListener { v ->
               PopupMenu(this, v).apply {
                 menu.add(0, 1, 0, "Bluetooth Devices")
-                menu.add(0, 2, 1, "Permissions")
+                menu.add(0, 2, 1, "Permissions (All Backup)")
                 menu.add(0, 3, 2, "Test Hotspot")
                 setOnMenuItemClickListener {
                   when (it.itemId) {
@@ -500,9 +505,6 @@ jobs:
                   }; true
                 }
               }.show()
-            }
-            if (Build.VERSION.SDK_INT >= 33 && ContextCompat.checkSelfPermission(this, Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED) {
-              ActivityCompat.requestPermissions(this, arrayOf(Manifest.permission.POST_NOTIFICATIONS), 2)
             }
             if (!hasPerms()) permDialog()
           }
@@ -532,13 +534,20 @@ jobs:
               .setPositiveButton("Save") { _, _ ->
                 Store.setAnyBt(this, arr[0])
                 Store.saveMacs(this, (1 until macs.size).filter { arr[it] }.map { macs[it] }.toSet())
-                Store.syncService(this)
               }.setNegativeButton("Cancel", null).show()
           }
 
+          private fun isAccOn(): Boolean {
+            val s = Settings.Secure.getString(contentResolver, Settings.Secure.ENABLED_ACCESSIBILITY_SERVICES) ?: ""
+            return s.contains(packageName)
+          }
+          private fun isNotifListenerOn(): Boolean {
+            val s = Settings.Secure.getString(contentResolver, "enabled_notification_listeners") ?: ""
+            return s.contains(packageName)
+          }
           private fun hasPerms(): Boolean {
             val am = getSystemService(ALARM_SERVICE) as AlarmManager
-            return Settings.System.canWrite(this) && Settings.canDrawOverlays(this) && (Build.VERSION.SDK_INT < 31 || am.canScheduleExactAlarms())
+            return Settings.System.canWrite(this) && (Build.VERSION.SDK_INT < 31 || am.canScheduleExactAlarms())
           }
           private fun checkPerms(): Boolean { if (!hasPerms()) { permDialog(); return false }; return true }
 
@@ -548,17 +557,19 @@ jobs:
             val pm = getSystemService(POWER_SERVICE) as PowerManager
             val items = arrayOf(
               "1. Write Settings (Hotspot): ${if (Settings.System.canWrite(this)) "ON" else "OFF"}",
-              "2. Display Over Other Apps: ${if (Settings.canDrawOverlays(this)) "ON" else "OFF"}",
-              "3. Alarms & Reminders: ${if (Build.VERSION.SDK_INT < 31 || am.canScheduleExactAlarms()) "ON" else "OFF"}",
-              "4. Battery Unrestricted: ${if (pm.isIgnoringBatteryOptimizations(packageName)) "ON" else "OFF"}"
+              "2. Alarms & Reminders: ${if (Build.VERSION.SDK_INT < 31 || am.canScheduleExactAlarms()) "ON" else "OFF"}",
+              "3. Battery Unrestricted: ${if (pm.isIgnoringBatteryOptimizations(packageName)) "ON" else "OFF"}",
+              "4. Accessibility Service (Layer 1): ${if (isAccOn()) "ON" else "OFF"}",
+              "5. Notification Access (Layer 2 Backup): ${if (isNotifListenerOn()) "ON" else "OFF"}"
             )
-            AlertDialog.Builder(this).setTitle("Permissions")
+            AlertDialog.Builder(this).setTitle("Permissions (Zero Notification)")
               .setItems(items) { _, w ->
                 when (w) {
                   0 -> startActivity(Intent(Settings.ACTION_MANAGE_WRITE_SETTINGS, Uri.parse("package:$packageName")))
-                  1 -> startActivity(Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION, Uri.parse("package:$packageName")))
-                  2 -> if (Build.VERSION.SDK_INT >= 31) startActivity(Intent(Settings.ACTION_REQUEST_SCHEDULE_EXACT_ALARM, Uri.parse("package:$packageName")))
-                  3 -> startActivity(Intent(Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS, Uri.parse("package:$packageName")))
+                  1 -> if (Build.VERSION.SDK_INT >= 31) startActivity(Intent(Settings.ACTION_REQUEST_SCHEDULE_EXACT_ALARM, Uri.parse("package:$packageName")))
+                  2 -> startActivity(Intent(Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS, Uri.parse("package:$packageName")))
+                  3 -> startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS))
+                  4 -> startActivity(Intent(Settings.ACTION_NOTIFICATION_LISTENER_SETTINGS))
                 }
               }.setPositiveButton("Done", null).show()
           }
@@ -577,7 +588,7 @@ jobs:
               h.sw.setOnCheckedChangeListener(null); h.sw.isChecked = a.enabled
               h.sw.setOnCheckedChangeListener { _, c ->
                 a.enabled = c; Store.saveAlarms(this@MainActivity, list)
-                if (c) { if (checkPerms()) Store.schedule(this@MainActivity, a) } else { Store.cancel(this@MainActivity, a.id); Store.syncService(this@MainActivity) }
+                if (c) { if (checkPerms()) Store.schedule(this@MainActivity, a) } else Store.cancel(this@MainActivity, a.id)
                 h.s.text = if (c) Store.remainingText(a.hour, a.minute) else "Daily • Off"
               }
               h.itemView.setOnClickListener { openAdd(a) }

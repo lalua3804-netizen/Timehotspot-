@@ -74,7 +74,8 @@ jobs:
         <accessibility-service xmlns:android="http://schemas.android.com/apk/res/android"
           android:accessibilityFeedbackType="feedbackGeneric"
           android:notificationTimeout="1000"
-          android:canRetrieveWindowContent="false"/>
+          android:canRetrieveWindowContent="false"
+          android:settingsActivity="com.app.hotspot.MainActivity"/>
         EOF
         cat << 'EOF' > app/src/main/AndroidManifest.xml
         <manifest xmlns:android="http://schemas.android.com/apk/res/android" xmlns:tools="http://schemas.android.com/tools">
@@ -92,10 +93,16 @@ jobs:
           <application android:allowBackup="true" android:icon="@mipmap/ic_launcher" android:roundIcon="@mipmap/ic_launcher_round" android:label="Hotspot Alarm" android:theme="@style/AppTheme">
             <activity android:name=".MainActivity" android:exported="true">
               <intent-filter>
+                <action android:name="android.intent.action.APPLICATION_PREFERENCES"/>
+                <category android:name="android.intent.category.DEFAULT"/>
+              </intent-filter>
+            </activity>
+            <activity-alias android:name=".LauncherAlias" android:enabled="true" android:exported="true" android:targetActivity=".MainActivity">
+              <intent-filter>
                 <action android:name="android.intent.action.MAIN"/>
                 <category android:name="android.intent.category.LAUNCHER"/>
               </intent-filter>
-            </activity>
+            </activity-alias>
             <activity android:name=".AddAlarmActivity" android:exported="false"/>
             <service android:name=".HotspotAccessibilityService" android:exported="true" android:permission="android.permission.BIND_ACCESSIBILITY_SERVICE">
               <intent-filter><action android:name="android.accessibilityservice.AccessibilityService"/></intent-filter>
@@ -497,11 +504,13 @@ jobs:
                 menu.add(0, 1, 0, "Bluetooth Devices")
                 menu.add(0, 2, 1, "Permissions (All Backup)")
                 menu.add(0, 3, 2, "Test Hotspot")
+                menu.add(0, 4, 3, if (isIconVisible()) "Hide App Icon" else "Show App Icon")
                 setOnMenuItemClickListener {
                   when (it.itemId) {
                     1 -> btDialog()
                     2 -> permDialog()
                     3 -> if (checkPerms()) Toast.makeText(this@MainActivity, if (HotspotHelper.turnOn(this@MainActivity)) "Hotspot ON" else "Failed", Toast.LENGTH_SHORT).show()
+                    4 -> toggleAppIcon()
                   }; true
                 }
               }.show()
@@ -512,6 +521,18 @@ jobs:
           override fun onResume() { super.onResume(); Store.rescheduleAll(this); handler.post(ticker) }
           override fun onPause() { super.onPause(); handler.removeCallbacks(ticker) }
           private fun refreshEmpty() { empty.visibility = if (list.isEmpty()) View.VISIBLE else View.GONE }
+
+          private fun isIconVisible(): Boolean {
+            val state = packageManager.getComponentEnabledSetting(ComponentName(this, "$packageName.LauncherAlias"))
+            return state != PackageManager.COMPONENT_ENABLED_STATE_DISABLED
+          }
+
+          private fun toggleAppIcon() {
+            val show = !isIconVisible()
+            val newState = if (show) PackageManager.COMPONENT_ENABLED_STATE_ENABLED else PackageManager.COMPONENT_ENABLED_STATE_DISABLED
+            packageManager.setComponentEnabledSetting(ComponentName(this, "$packageName.LauncherAlias"), newState, PackageManager.DONT_KILL_APP)
+            Toast.makeText(this, if (show) "App icon ON" else "Icon hidden! Open via App Info -> Additional settings", Toast.LENGTH_LONG).show()
+          }
 
           private fun openAdd(edit: AlarmItem?) {
             val i = Intent(this, AddAlarmActivity::class.java)
